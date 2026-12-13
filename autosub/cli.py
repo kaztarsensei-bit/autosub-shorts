@@ -1,137 +1,106 @@
 import argparse
+import os
+
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
 from faster_whisper import WhisperModel
-from moviepy import VideoFileClip, ImageClip, CompositeVideoClip
+from moviepy import CompositeVideoClip, ImageClip, VideoFileClip
+from PIL import Image, ImageDraw, ImageFont
 
 
-def create_word_image(
-    text,
-    width,
-    height,
-    font_path=None,
-    font_size=85,
-    text_color=(255, 230, 0),
-    stroke_color=(0, 0, 0),
-    stroke_width=8,
-):
-    """Genere une image transparente avec le mot stylise."""
-    img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
+def load_font(path, size):
+    candidates = (path, "arialbd.ttf", "Arial Bold.ttf", "DejaVuSans-Bold.ttf", "LiberationSans-Bold.ttf")
+    for candidate in filter(None, candidates):
+        try:
+            return ImageFont.truetype(candidate, size)
+        except OSError:
+            pass
+    print("Police TTF introuvable ; police intégrée utilisée.")
+    return ImageFont.load_default()
 
-    try:
-        font = ImageFont.truetype(font_path or "arialbd.ttf", font_size)
-    except IOError:
-        font = ImageFont.load_default()
 
+def create_word_image(text, font, color, stroke=5):
     text = text.upper().strip()
-    bbox = draw.textbbox((0, 0), text, font=font, stroke_width=stroke_width)
-    text_w = bbox[2] - bbox[0]
-    text_h = bbox[3] - bbox[1]
-
-    x = (width - text_w) // 2
-    y = int(height * 0.68) - (text_h // 2)
-
-    draw.text((x + 4, y + 6), text, font=font, fill=(0, 0, 0, 180))
-    draw.text(
-        (x, y),
-        text,
-        font=font,
-        fill=text_color,
-        stroke_width=stroke_width,
-        stroke_fill=stroke_color,
-    )
-    return np.array(img)
+    if not text:
+        return None
+    probe = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+    box = probe.textbbox((0, 0), text, font=font, stroke_width=stroke)
+    pad = stroke + 6
+    image = Image.new("RGBA", (box[2] - box[0] + pad * 2, box[3] - box[1] + pad * 2))
+    draw = ImageDraw.Draw(image)
+    x, y = pad - box[0], pad - box[1]
+    draw.text((x + 3, y + 4), text, font=font, fill=(0, 0, 0, 180), stroke_width=stroke)
+    draw.text((x, y), text, font=font, fill=color, stroke_width=stroke, stroke_fill=(0, 0, 0))
+    return np.asarray(image)
 
 
-def generate_subtitled_video(
-    input_path,
-    output_path,
-    model_size="base",
-    language=None,
-    font_path=None,
-    color="#FFE600",
-):
-    print(f"Chargement du modele Whisper ({model_size})...")
-    model = WhisperModel(model_size, device="auto", compute_type="int8")
+def parse_color(value):
+    value = value.removeprefix("#")
+    if len(value) != 6:
+        raise ValueError("La couleur doit être au format #RRGGBB, par exemple #FFE600.")
+    try:
+        return tuple(int(value[i:i + 2], 16) for i in (0, 2, 4))
+    except ValueError as exc:
+        raise ValueError("La couleur doit être au format #RRGGBB, par exemple #FFE600.") from exc
 
-    print("Transcription mot a mot en cours...")
-    segments, _ = model.transcribe(input_path, language=language, word_timestamps=True)
 
+def generate_subtitled_video(input_path, output_path, model_size="base", language=None, font_path=None, color="#FFE600"):
+    if not os.path.isfile(input_path):
+        raise FileNotFoundError(f"Vidéo introuvable : {input_path}")
+    if os.path.normcase(os.path.abspath(input_path)) == os.path.normcase(os.path.abspath(output_path)):
+        raise ValueError("Le fichier de sortie doit être différent de la vidéo source.")
+
+    rgb = parse_color(color)
+    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
     video = VideoFileClip(input_path)
-    w, h = video.size
-    clips = [video]
+    final_video = None
+    try:
+        if video.audio is None:
+            raise ValueError("La vidéo ne contient pas de piste audio.")
 
-    hex_color = color.lstrip("#")
-    rgb_color = tuple(int(hex_color[i : i + 2], 16) for i in (0, 2, 4))
+        print(f"Chargement du modèle Whisper ({model_size})...")
+        model = WhisperModel(model_size, device="auto", compute_type="int8")
+        print("Transcription mot à mot en cours...")
+        segments, _ = model.transcribe(input_path, language=language, word_timestamps=True)
 
-    word_count = 0
-    for segment in segments:
-        if not segment.words:
-            continue
-        for word in segment.words:
-            duration = word.end - word.start
-            if duration <= 0.05:
-                continue
+        width, height = video.size
+        font = load_font(font_path, max(24, int(width * 0.085)))
+        clips = [video]
+        count = 0
+        for segment in segments:
+            for word in segment.words or ():
+                duration = word.end - word.start
+                if duration <= 0.05 or not word.word.strip():
+                    continue
+                image = create_word_image(word.word, font, rgb)
+                y = max(0, int(height * 0.68 - image.shape[0] / 2))
+                clips.append(ImageClip(image).with_start(word.start).with_duration(duration).with_position(("center", y)))
+                count += 1
 
-            img_array = create_word_image(
-                word.word,
-                w,
-                h,
-                font_path=font_path,
-                font_size=int(w * 0.085),
-                text_color=rgb_color,
-            )
-
-            txt_clip = (
-                ImageClip(img_array)
-                .with_start(word.start)
-                .with_duration(duration)
-            )
-            clips.append(txt_clip)
-            word_count += 1
-
-    print(f"Rendu de la video avec {word_count} sous-titres dynamiques...")
-    final_video = CompositeVideoClip(clips)
-    final_video.write_videofile(
-        output_path,
-        codec="libx264",
-        audio_codec="aac",
-        fps=video.fps or 30,
-        logger="bar",
-    )
-    print(f"Termine ! Video enregistree sous : {output_path}")
+        if not count:
+            print("Aucune parole détectée ; la vidéo sera rendue sans sous-titres.")
+        print(f"Rendu de la vidéo avec {count} sous-titres...")
+        final_video = CompositeVideoClip(clips, size=video.size)
+        final_video.write_videofile(output_path, codec="libx264", audio_codec="aac", fps=video.fps or 30, logger="bar")
+        print(f"Terminé : {output_path}")
+    finally:
+        if final_video:
+            final_video.close()
+        video.close()
 
 
 def main():
-    parser = argparse.ArgumentParser(
-        description="Generateur local de sous-titres dynamiques style TikTok/Shorts."
-    )
-    parser.add_argument("input", help="Chemin vers la video source (ex: video.mp4)")
-    parser.add_argument(
-        "-o", "--output", default="output_subtitled.mp4", help="Chemin de la video de sortie"
-    )
-    parser.add_argument(
-        "-m",
-        "--model",
-        default="base",
-        choices=["tiny", "base", "small", "medium"],
-        help="Taille du modele Whisper",
-    )
-    parser.add_argument(
-        "-l", "--lang", default=None, help="Code langue (ex: fr, en). Auto-detecte par defaut."
-    )
-    parser.add_argument(
-        "-f", "--font", default=None, help="Chemin vers une police .ttf personnalisee"
-    )
-    parser.add_argument(
-        "-c", "--color", default="#FFE600", help="Couleur du texte en hexadecimal (defaut: #FFE600)"
-    )
-
+    parser = argparse.ArgumentParser(description="Sous-titres dynamiques mot à mot pour vidéos courtes.")
+    parser.add_argument("input", help="Vidéo source, par exemple video.mp4")
+    parser.add_argument("-o", "--output", default="output_subtitled.mp4", help="Fichier vidéo créé")
+    parser.add_argument("-m", "--model", default="base", choices=("tiny", "base", "small", "medium"), help="Taille du modèle Whisper")
+    parser.add_argument("-l", "--lang", default=None, help="Langue, par exemple fr (détection automatique par défaut)")
+    parser.add_argument("-f", "--font", default=None, help="Chemin vers une police TTF")
+    parser.add_argument("-c", "--color", default="#FFE600", help="Couleur du texte au format #RRGGBB")
     args = parser.parse_args()
-    generate_subtitled_video(
-        args.input, args.output, args.model, args.lang, args.font, args.color
-    )
+    try:
+        generate_subtitled_video(args.input, args.output, args.model, args.lang, args.font, args.color)
+    except (OSError, ValueError, RuntimeError) as exc:
+        parser.exit(1, f"Erreur : {exc}\n")
 
 
 if __name__ == "__main__":
