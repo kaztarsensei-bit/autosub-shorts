@@ -1,3 +1,4 @@
+Ini, TOML
 [build-system]
 requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
@@ -5,19 +6,17 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "autosub-shorts"
 version = "0.1.0"
-description = "Local CLI tool to burn dynamic TikTok/Shorts-style word-by-word subtitles into vertical videos."
+description = "Sous-titres dynamiques mot à mot pour vidéos courtes."
 readme = "README.md"
 requires-python = ">=3.9"
-license = {text = "MIT"}
+license = { text = "MIT" }
 dependencies = [
     "faster-whisper>=1.0.0",
     "moviepy>=2.0.0",
     "Pillow>=10.0.0",
-    "numpy>=1.24.0"
+    "numpy>=1.24.0",
+    "av<16",
 ]
 
 [project.scripts]
 autosub = "autosub.cli:main"
-
-[tool.setuptools]
-packages = ["autosub"]
